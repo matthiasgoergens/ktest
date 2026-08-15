@@ -99,7 +99,8 @@ impl Supervisor {
             self.current_test.as_deref().unwrap_or("(no test)"),
             fname
         );
-        File::create(&path).unwrap_or_else(|_| die(&format!("error opening {path}: {}", errno_msg())))
+        File::create(&path)
+            .unwrap_or_else(|_| die(&format!("error opening {path}: {}", errno_msg())))
     }
 
     fn write_test_file(&self, fname: &str, contents: &str) {
@@ -188,19 +189,17 @@ fn block_signals() {
 // child and exit 1; SIGCHLD (the child died early) is a test failure.
 fn spawn_signal_thread() {
     let set = handled_sigset();
-    std::thread::spawn(move || {
-        loop {
-            let mut sig: c_int = 0;
-            if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
-                continue;
-            }
-            eprintln!("caught signal {sig}, exiting");
-            let child = CHILD.load(Ordering::Relaxed);
-            if child != 0 {
-                unsafe { libc::kill(child, libc::SIGTERM) };
-            }
-            std::process::exit(1);
+    std::thread::spawn(move || loop {
+        let mut sig: c_int = 0;
+        if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+            continue;
         }
+        eprintln!("caught signal {sig}, exiting");
+        let child = CHILD.load(Ordering::Relaxed);
+        if child != 0 {
+            unsafe { libc::kill(child, libc::SIGTERM) };
+        }
+        std::process::exit(1);
     });
 }
 
@@ -212,18 +211,28 @@ struct DeadlineTimer {
 
 impl DeadlineTimer {
     fn new() -> Self {
-        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+        let fd = unsafe {
+            libc::timerfd_create(
+                libc::CLOCK_MONOTONIC,
+                libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+            )
+        };
         if fd < 0 {
             die(&format!("timerfd_create error: {}", errno_msg()));
         }
-        Self { fd: unsafe { File::from_raw_fd(fd) } }
+        Self {
+            fd: unsafe { File::from_raw_fd(fd) },
+        }
     }
 
     // Disarm and re-arm at now + seconds (alarm() semantics: the previous
     // timer is replaced).
     fn arm(&self, seconds: u64) {
         let spec = libc::itimerspec {
-            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
             it_value: libc::timespec {
                 tv_sec: seconds as libc::time_t,
                 tv_nsec: 0,
@@ -311,89 +320,96 @@ impl Escalation {
     }
 }
 
-// One line of the child's stream: read it, handle the test lifecycle
-// and the -S/-F exit conditions. Returns false when the run should stop
-// (EOF, or a verdict the flags asked to exit on).
-fn process_line(
-    reader: &mut BufReader<File>,
-    line: &mut String,
-    sup: &mut Supervisor,
-    full: &mut File,
-    esc: &mut Escalation,
-    timer: &DeadlineTimer,
-    start: &std::time::Instant,
+// The whole run's state: the child stream, the supervisor bookkeeping,
+// the timeout machinery. process_line() is the per-line state machine.
+struct Run {
+    reader: BufReader<File>,
+    line: String,
+    sup: Supervisor,
+    full: File,
+    esc: Escalation,
+    timer: DeadlineTimer,
+    pidfd_file: File,
+    start: std::time::Instant,
     exit_on_success: bool,
     exit_on_failure: bool,
-    ret: &mut i32,
-) -> bool {
-    line.clear();
-    match reader.read_line(line) {
-        Ok(0) => return false, // EOF
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {
-            return true;
+    ret: i32,
+}
+
+impl Run {
+    // One line of the child's stream: read it, handle the test lifecycle
+    // and the -S/-F exit conditions. Returns false when the run should
+    // stop (EOF, or a verdict the flags asked to exit on).
+    fn process_line(&mut self) -> bool {
+        self.line.clear();
+        match self.reader.read_line(&mut self.line) {
+            Ok(0) => return false, // EOF
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {
+                return true;
+            }
+            Err(e) => die(&format!("error reading child output: {e}")),
         }
-        Err(e) => die(&format!("error reading child output: {e}")),
+
+        let now = self.start.elapsed().as_secs();
+        let line = strim(&self.line).to_string();
+
+        let output = format!("{:05} {line}\n", now);
+
+        if let Some(w) = line.strip_prefix("WATCHDOG ") {
+            self.esc.reset(atol(w));
+            self.timer.arm(atol(w));
+        }
+
+        let new_test = test_is_starting(&line);
+
+        // If a test is starting, close the log file for the previous
+        // test and reset the timeout:
+        if self.sup.current_test.is_some() && new_test.is_some() {
+            self.sup.test_end(now);
+            self.esc.reset(self.sup.default_timeout);
+            self.timer.arm(self.sup.default_timeout);
+        }
+        if let Some(nt) = new_test {
+            self.sup.test_start(nt, now);
+            self.esc.reset(self.sup.default_timeout);
+            self.timer.arm(self.sup.default_timeout);
+        }
+
+        self.sup.echo(&output, &mut self.full);
+
+        if self.sup.current_test.is_some() && test_is_ending(&line) {
+            self.sup.write_test_file("status", &format!("{line}\n"));
+            self.sup.test_end(now);
+            self.esc.reset(self.sup.default_timeout);
+            self.timer.arm(self.sup.default_timeout);
+        }
+
+        if self.exit_on_failure && line.starts_with("TEST FAILED") {
+            return false;
+        }
+        if self.exit_on_failure && line.contains("FAILED TIMEOUT") {
+            return false;
+        }
+        if self.exit_on_success && line.starts_with("TEST SUCCESS") {
+            self.ret = 0;
+            return false;
+        }
+
+        // BUG: / kernel BUG at indicates a real fault; arm a short
+        // post-mortem timer so the supervisor doesn't sit on a wedged
+        // kernel. Match the colon explicitly so this doesn't fire on
+        // benign substrings like "DEBUG BUILD" / "DEBUG_INFO".
+        if self.exit_on_failure
+            && (line.contains("Kernel panic")
+                || line.contains("BUG:")
+                || line.contains("kernel BUG at"))
+        {
+            self.timer.arm(5);
+        }
+
+        true
     }
-
-    let now = start.elapsed().as_secs();
-    let line = strim(line).to_string();
-
-    let output = format!("{:05} {line}\n", now);
-
-    if let Some(w) = line.strip_prefix("WATCHDOG ") {
-        esc.reset(atol(w));
-        timer.arm(atol(w));
-    }
-
-    let new_test = test_is_starting(&line);
-
-    // If a test is starting, close the log file for the previous test
-    // and reset the timeout:
-    if sup.current_test.is_some() && new_test.is_some() {
-        sup.test_end(now);
-        esc.reset(sup.default_timeout);
-        timer.arm(sup.default_timeout);
-    }
-    if let Some(nt) = new_test {
-        sup.test_start(nt, now);
-        esc.reset(sup.default_timeout);
-        timer.arm(sup.default_timeout);
-    }
-
-    sup.echo(&output, full);
-
-    if sup.current_test.is_some() && test_is_ending(&line) {
-        sup.write_test_file("status", &format!("{line}\n"));
-        sup.test_end(now);
-        esc.reset(sup.default_timeout);
-        timer.arm(sup.default_timeout);
-    }
-
-    if exit_on_failure && line.starts_with("TEST FAILED") {
-        return false;
-    }
-    if exit_on_failure && line.contains("FAILED TIMEOUT") {
-        return false;
-    }
-    if exit_on_success && line.starts_with("TEST SUCCESS") {
-        *ret = 0;
-        return false;
-    }
-
-    // BUG: / kernel BUG at indicates a real fault; arm a short
-    // post-mortem timer so the supervisor doesn't sit on a wedged
-    // kernel. Match the colon explicitly so this doesn't fire on
-    // benign substrings like "DEBUG BUILD" / "DEBUG_INFO".
-    if exit_on_failure
-        && (line.contains("Kernel panic")
-            || line.contains("BUG:")
-            || line.contains("kernel BUG at"))
-    {
-        timer.arm(5);
-    }
-
-    true
 }
 
 fn main() {
@@ -408,7 +424,8 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut opt_val = |name: &str| -> String {
-            args.next().unwrap_or_else(|| die(&format!("option {name} requires an argument")))
+            args.next()
+                .unwrap_or_else(|| die(&format!("option {name} requires an argument")))
         };
         match a.as_str() {
             "-S" => exit_on_success = true,
@@ -477,7 +494,9 @@ fn main() {
             Ok(())
         });
     }
-    let child = cmd.spawn().unwrap_or_else(|e| die(&format!("error execing {cmd0}: {e}")));
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| die(&format!("error execing {cmd0}: {e}")));
 
     CHILD.store(child.id() as pid_t, Ordering::Relaxed);
     let childfd = fds[1];
@@ -498,11 +517,11 @@ fn main() {
     }
 
     let full_log_path = format!("{logdir}/{full_log}");
-    let mut full = File::create(&full_log_path)
+    let full = File::create(&full_log_path)
         .unwrap_or_else(|_| die(&format!("error opening {full_log_path}: {}", errno_msg())));
 
     let timer = DeadlineTimer::new();
-    let mut esc = Escalation {
+    let esc = Escalation {
         stage: 0,
         timeout: default_timeout,
         child: child.id() as pid_t,
@@ -510,7 +529,7 @@ fn main() {
     };
     timer.arm(default_timeout);
 
-    let mut sup = Supervisor {
+    let sup = Supervisor {
         logdir,
         test_basename,
         default_timeout,
@@ -519,24 +538,33 @@ fn main() {
         current_test_log: None,
     };
 
-    let mut ret: i32 = 1;
-    let mut reader = BufReader::new(read);
-    let mut line = String::new();
-    let start = std::time::Instant::now();
+    let mut run = Run {
+        reader: BufReader::new(read),
+        line: String::new(),
+        sup,
+        full,
+        esc,
+        timer,
+        pidfd_file,
+        start: std::time::Instant::now(),
+        exit_on_success,
+        exit_on_failure,
+        ret: 1,
+    };
 
     let mut pollfds = [
         libc::pollfd {
-            fd: reader.get_ref().as_raw_fd(),
+            fd: run.reader.get_ref().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
         libc::pollfd {
-            fd: timer.fd.as_raw_fd(),
+            fd: run.timer.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
         libc::pollfd {
-            fd: pidfd_file.as_raw_fd(),
+            fd: run.pidfd_file.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -547,19 +575,13 @@ fn main() {
         // write end for marker injection, so there is no EOF - drain
         // whatever is buffered, then stop.
         if pollfds[2].revents & libc::POLLIN != 0 {
-            while reader.fill_buf().map(|b| !b.is_empty()).unwrap_or(false) {
-                if !process_line(
-                    &mut reader,
-                    &mut line,
-                    &mut sup,
-                    &mut full,
-                    &mut esc,
-                    &timer,
-                    &start,
-                    exit_on_success,
-                    exit_on_failure,
-                    &mut ret,
-                ) {
+            while run
+                .reader
+                .fill_buf()
+                .map(|b| !b.is_empty())
+                .unwrap_or(false)
+            {
+                if !run.process_line() {
                     break 'run;
                 }
             }
@@ -569,7 +591,11 @@ fn main() {
         // The BufReader may already hold lines read in a previous burst;
         // process them without waiting on poll (poll would block on the
         // now-empty pipe while lines sit unprocessed).
-        let buffered = reader.fill_buf().map(|b| !b.is_empty()).unwrap_or(false);
+        let buffered = run
+            .reader
+            .fill_buf()
+            .map(|b| !b.is_empty())
+            .unwrap_or(false);
 
         if !buffered {
             pollfds[0].revents = 0;
@@ -584,28 +610,17 @@ fn main() {
             }
         }
 
-        if buffered || pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            if !process_line(
-                &mut reader,
-                &mut line,
-                &mut sup,
-                &mut full,
-                &mut esc,
-                &timer,
-                &start,
-                exit_on_success,
-                exit_on_failure,
-                &mut ret,
-            ) {
-                break 'run;
-            }
+        if (buffered || pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
+            && !run.process_line()
+        {
+            break 'run;
         }
 
-        if !buffered && pollfds[1].revents & libc::POLLIN != 0 && timer.fired() {
-            esc.tick(&timer, sup.current_test.as_deref());
+        if !buffered && pollfds[1].revents & libc::POLLIN != 0 && run.timer.fired() {
+            run.esc.tick(&run.timer, run.sup.current_test.as_deref());
         }
     }
 
     unsafe { libc::kill(CHILD.load(Ordering::Relaxed), libc::SIGTERM) };
-    std::process::exit(ret);
+    std::process::exit(run.ret);
 }
