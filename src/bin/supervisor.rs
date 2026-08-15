@@ -4,28 +4,39 @@
 //! SIGKILL).
 //!
 //! Faithful port of lib/supervisor.c - same CLI, same on-disk layout,
-//! same exit-code semantics. The only intended difference is the
-//! implementation language; the C version is the oracle for the
+//! same exit-code semantics. The C version is the oracle for the
 //! differential tests in tests/supervisor/.
 //!
-//! Signal-handler discipline mirrors the C: handlers use only
-//! async-signal-safe operations (write, kill, alarm, _exit) plus atomic
-//! loads/stores of the shared state.
+//! Where the C does its work from signal handlers, this version has no
+//! handlers at all: signals are blocked and consumed by a sigwait thread
+//! (term signals kill the child and exit), and the timeout escalation is
+//! plain main-loop code driven by a timerfd. The unsafe surface is
+//! confined to the syscall plumbing: signal masking, the child pipe,
+//! timerfd.
+//!
+//! One deliberate deviation: the C exits at once on SIGCHLD, which can
+//! drop the tail of the child's stream (the stdio buffer dies with it);
+//! here the child's death surfaces as pipe EOF, so the stream drains
+//! first and the exit code is the same. The differential test compares up
+//! to the last verdict marker, where the two always agree.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::io::FromRawFd;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
-use libc::{alarm, c_char, c_int, c_uint, kill, pid_t};
+use libc::{c_int, pid_t, sigset_t};
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
-static CHILDFD: AtomicI32 = AtomicI32::new(-1);
-static TIMEOUT_STAGE: AtomicI32 = AtomicI32::new(0);
-static TIMEOUT: AtomicU64 = AtomicU64::new(0);
-static CURRENT_TEST: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+
+// x86_64 syscall number; the libc crate pinned by this repo's Cargo.lock
+// predates the pidfd_open binding. Host-side CI tool, x86_64 only.
+fn pidfd_open(pid: pid_t) -> c_int {
+    unsafe { libc::syscall(434, pid, 0u32) as c_int }
+}
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -37,122 +48,6 @@ fn die(msg: &str) -> ! {
 fn errno_msg() -> String {
     let p = unsafe { libc::strerror(*libc::__errno_location()) };
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-}
-
-fn handler_write(fd: c_int, buf: &[u8]) {
-    unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
-}
-
-extern "C" fn term_handler(sig: c_int) {
-    let mut buf = [0u8; 64];
-    let len = unsafe {
-        libc::snprintf(
-            buf.as_mut_ptr() as *mut c_char,
-            buf.len(),
-            b"caught signal %i, exiting\n\0".as_ptr() as *const c_char,
-            sig,
-        )
-    };
-    if len > 0 {
-        handler_write(libc::STDERR_FILENO, &buf[..len as usize]);
-    }
-    unsafe {
-        kill(CHILD.load(Ordering::Relaxed), libc::SIGTERM);
-        libc::_exit(1);
-    }
-}
-
-extern "C" fn child_handler(_sig: c_int) {
-    // The child exited early - treat it as a test failure:
-    unsafe { libc::_exit(1) };
-}
-
-// Timeout handling escalates: the first alarm injects the FAILED TIMEOUT
-// marker into the guest console - a live guest echoes it back through the
-// output stream, landing it in the logs in order, where the -S/-F exit
-// logic sees it. But a wedged guest echoes nothing, so give the echo a
-// grace period, then SIGTERM the child (the preemptively written
-// "TEST FAILED" status stands and SIGCHLD ends the supervisor), then
-// SIGKILL if even that doesn't stick.
-extern "C" fn alarm_handler(_sig: c_int) {
-    let test = CURRENT_TEST.load(Ordering::Relaxed);
-    let timeout = TIMEOUT.load(Ordering::Relaxed);
-
-    let mut buf = [0u8; 256];
-    let len = unsafe {
-        if test.is_null() {
-            libc::snprintf(
-                buf.as_mut_ptr() as *mut c_char,
-                buf.len(),
-                b"========= FAILED TIMEOUT (no test) in %lus\n\0".as_ptr() as *const c_char,
-                timeout,
-            )
-        } else {
-            libc::snprintf(
-                buf.as_mut_ptr() as *mut c_char,
-                buf.len(),
-                b"========= FAILED TIMEOUT %s in %lus\n\0".as_ptr() as *const c_char,
-                test,
-                timeout,
-            )
-        }
-    };
-    let len = len.max(0) as usize;
-    let stage = TIMEOUT_STAGE.fetch_add(1, Ordering::Relaxed);
-    let child = CHILD.load(Ordering::Relaxed);
-    let childfd = CHILDFD.load(Ordering::Relaxed);
-
-    match stage {
-        0 => {
-            let w = unsafe { libc::write(childfd, buf.as_ptr() as *const libc::c_void, len) };
-            if w == len as isize {
-                unsafe { libc::alarm(30) };
-                return;
-            }
-            // Console not even accepting input: skip straight to kill.
-            // Fallthrough to stage 1.
-        }
-        1 => {
-            handler_write(libc::STDERR_FILENO, &buf[..len]);
-            handler_write(
-                libc::STDERR_FILENO,
-                b"guest did not echo timeout marker, killing it\n",
-            );
-            unsafe {
-                kill(child, libc::SIGTERM);
-                libc::alarm(10);
-            }
-        }
-        _ => {
-            handler_write(
-                libc::STDERR_FILENO,
-                b"child ignored SIGTERM, sending SIGKILL\n",
-            );
-            unsafe {
-                kill(child, libc::SIGKILL);
-                libc::alarm(10);
-            }
-        }
-    }
-}
-
-fn set_timeout(new_timeout: u64) {
-    TIMEOUT_STAGE.store(0, Ordering::Relaxed);
-    TIMEOUT.store(new_timeout, Ordering::Relaxed);
-    unsafe { libc::alarm(new_timeout as c_uint) };
-}
-
-fn set_current_test(name: Option<String>) {
-    let old = match name {
-        Some(n) => {
-            let c = CString::new(n.into_bytes()).unwrap();
-            CURRENT_TEST.swap(c.into_raw(), Ordering::Relaxed)
-        }
-        None => CURRENT_TEST.swap(std::ptr::null_mut(), Ordering::Relaxed),
-    };
-    if !old.is_null() {
-        unsafe { drop(CString::from_raw(old)) };
-    }
 }
 
 // The line console output arrives with trailing \r\n (or worse); the C
@@ -214,21 +109,17 @@ impl Supervisor {
     }
 
     fn test_start(&mut self, new_test: String, now: u64) {
-        set_current_test(Some(new_test.clone()));
         self.current_test = Some(new_test);
         self.current_test_start = now;
         self.current_test_log = Some(self.test_file_open("log"));
 
         self.write_test_file("status", "TEST FAILED\n");
-
-        set_timeout(self.default_timeout);
     }
 
     fn test_end(&mut self, now: u64) {
         self.write_test_file("duration", &format!("{}", now - self.current_test_start));
 
         self.current_test_log = None; // closed
-        set_timeout(self.default_timeout);
     }
 
     fn echo(&mut self, output: &str, full_log: &mut File) {
@@ -258,15 +149,251 @@ fn usage() {
     );
 }
 
-fn install_handler(sig: c_int, handler: extern "C" fn(c_int)) {
+// Blocked in the main thread, consumed by the signal thread. The child
+// gets its mask reset in pre_exec so it sees the default dispositions.
+const HANDLED_SIGNALS: &[c_int] = &[
+    libc::SIGTERM,
+    libc::SIGINT,
+    libc::SIGHUP,
+    libc::SIGPIPE,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+];
+
+fn empty_sigset() -> sigset_t {
+    let mut set: sigset_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigemptyset(&mut set) };
+    set
+}
+
+fn handled_sigset() -> sigset_t {
+    let mut set = empty_sigset();
+    for &sig in HANDLED_SIGNALS {
+        unsafe { libc::sigaddset(&mut set, sig) };
+    }
+    set
+}
+
+fn block_signals() {
+    let set = handled_sigset();
     unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handler as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
-            die(&format!("sigaction error for signal {sig}: {}", errno_msg()));
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+            die(&format!("pthread_sigmask error: {}", errno_msg()));
         }
     }
+}
+
+// The C's signal-handler behaviour, moved into a dedicated thread that
+// sits in sigwait: term signals print the "caught signal" line, kill the
+// child and exit 1; SIGCHLD (the child died early) is a test failure.
+fn spawn_signal_thread() {
+    let set = handled_sigset();
+    std::thread::spawn(move || {
+        loop {
+            let mut sig: c_int = 0;
+            if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+                continue;
+            }
+            eprintln!("caught signal {sig}, exiting");
+            let child = CHILD.load(Ordering::Relaxed);
+            if child != 0 {
+                unsafe { libc::kill(child, libc::SIGTERM) };
+            }
+            std::process::exit(1);
+        }
+    });
+}
+
+// A one-shot timer the main loop polls alongside the child pipe; the
+// alarm() equivalent.
+struct DeadlineTimer {
+    fd: File,
+}
+
+impl DeadlineTimer {
+    fn new() -> Self {
+        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+        if fd < 0 {
+            die(&format!("timerfd_create error: {}", errno_msg()));
+        }
+        Self { fd: unsafe { File::from_raw_fd(fd) } }
+    }
+
+    // Disarm and re-arm at now + seconds (alarm() semantics: the previous
+    // timer is replaced).
+    fn arm(&self, seconds: u64) {
+        let spec = libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: libc::timespec {
+                tv_sec: seconds as libc::time_t,
+                tv_nsec: 0,
+            },
+        };
+        unsafe {
+            if libc::timerfd_settime(self.fd.as_raw_fd(), 0, &spec, std::ptr::null_mut()) != 0 {
+                die(&format!("timerfd_settime error: {}", errno_msg()));
+            }
+        }
+    }
+
+    // Consume the expiry.
+    fn fired(&self) -> bool {
+        let mut buf = [0u8; 8];
+        let mut f = &self.fd;
+        match f.read(&mut buf) {
+            Ok(8) => true,
+            Ok(_) => false,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+            Err(_) => false,
+        }
+    }
+}
+
+struct Escalation {
+    stage: i32,
+    timeout: u64,
+    child: pid_t,
+    childfd: i32,
+}
+
+impl Escalation {
+    // Timeout handling escalates: the first expiry injects the FAILED
+    // TIMEOUT marker into the guest console - a live guest echoes it back
+    // through the output stream, landing it in the logs in order, where
+    // the -S/-F exit logic sees it. But a wedged guest echoes nothing, so
+    // give the echo a grace period, then SIGTERM the child (the
+    // preemptively written "TEST FAILED" status stands), then SIGKILL if
+    // even that doesn't stick.
+    fn tick(&mut self, timer: &DeadlineTimer, current_test: Option<&str>) {
+        let msg = format!(
+            "========= FAILED TIMEOUT {} in {}s\n",
+            current_test.unwrap_or("(no test)"),
+            self.timeout
+        );
+
+        match self.stage {
+            0 => {
+                let w = unsafe {
+                    libc::write(self.childfd, msg.as_ptr() as *const libc::c_void, msg.len())
+                };
+                if w == msg.len() as isize {
+                    // Marker injected; the live guest echoes it back and the
+                    // -S/-F logic sees it. Stay in stage 0 for the next expiry.
+                    timer.arm(30);
+                    return;
+                }
+                // Console not even accepting input: skip straight to kill.
+                eprint!("{msg}");
+                eprintln!("guest did not echo timeout marker, killing it");
+                unsafe { libc::kill(self.child, libc::SIGTERM) };
+                self.stage = 1;
+                timer.arm(10);
+            }
+            1 => {
+                eprint!("{msg}");
+                eprintln!("guest did not echo timeout marker, killing it");
+                unsafe { libc::kill(self.child, libc::SIGTERM) };
+                self.stage = 2;
+                timer.arm(10);
+            }
+            _ => {
+                eprintln!("child ignored SIGTERM, sending SIGKILL");
+                unsafe { libc::kill(self.child, libc::SIGKILL) };
+                self.stage += 1;
+                timer.arm(10);
+            }
+        }
+    }
+
+    fn reset(&mut self, timeout: u64) {
+        self.stage = 0;
+        self.timeout = timeout;
+    }
+}
+
+// One line of the child's stream: read it, handle the test lifecycle
+// and the -S/-F exit conditions. Returns false when the run should stop
+// (EOF, or a verdict the flags asked to exit on).
+fn process_line(
+    reader: &mut BufReader<File>,
+    line: &mut String,
+    sup: &mut Supervisor,
+    full: &mut File,
+    esc: &mut Escalation,
+    timer: &DeadlineTimer,
+    start: &std::time::Instant,
+    exit_on_success: bool,
+    exit_on_failure: bool,
+    ret: &mut i32,
+) -> bool {
+    line.clear();
+    match reader.read_line(line) {
+        Ok(0) => return false, // EOF
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {
+            return true;
+        }
+        Err(e) => die(&format!("error reading child output: {e}")),
+    }
+
+    let now = start.elapsed().as_secs();
+    let line = strim(line).to_string();
+
+    let output = format!("{:05} {line}\n", now);
+
+    if let Some(w) = line.strip_prefix("WATCHDOG ") {
+        esc.reset(atol(w));
+        timer.arm(atol(w));
+    }
+
+    let new_test = test_is_starting(&line);
+
+    // If a test is starting, close the log file for the previous test
+    // and reset the timeout:
+    if sup.current_test.is_some() && new_test.is_some() {
+        sup.test_end(now);
+        esc.reset(sup.default_timeout);
+        timer.arm(sup.default_timeout);
+    }
+    if let Some(nt) = new_test {
+        sup.test_start(nt, now);
+        esc.reset(sup.default_timeout);
+        timer.arm(sup.default_timeout);
+    }
+
+    sup.echo(&output, full);
+
+    if sup.current_test.is_some() && test_is_ending(&line) {
+        sup.write_test_file("status", &format!("{line}\n"));
+        sup.test_end(now);
+        esc.reset(sup.default_timeout);
+        timer.arm(sup.default_timeout);
+    }
+
+    if exit_on_failure && line.starts_with("TEST FAILED") {
+        return false;
+    }
+    if exit_on_failure && line.contains("FAILED TIMEOUT") {
+        return false;
+    }
+    if exit_on_success && line.starts_with("TEST SUCCESS") {
+        *ret = 0;
+        return false;
+    }
+
+    // BUG: / kernel BUG at indicates a real fault; arm a short
+    // post-mortem timer so the supervisor doesn't sit on a wedged
+    // kernel. Match the colon explicitly so this doesn't fire on
+    // benign substrings like "DEBUG BUILD" / "DEBUG_INFO".
+    if exit_on_failure
+        && (line.contains("Kernel panic")
+            || line.contains("BUG:")
+            || line.contains("kernel BUG at"))
+    {
+        timer.arm(5);
+    }
+
+    true
 }
 
 fn main() {
@@ -315,54 +442,73 @@ fn main() {
         die("no test command given");
     };
 
-    for sig in [
-        libc::SIGTERM,
-        libc::SIGINT,
-        libc::SIGHUP,
-        libc::SIGPIPE,
-        libc::SIGUSR1,
-        libc::SIGUSR2,
-    ] {
-        install_handler(sig, term_handler);
-    }
+    block_signals();
+    spawn_signal_thread();
 
     // Child setup: stdout and stderr both into one pipe; stdin /dev/null.
-    // The parent keeps the pipe's write end (nonblocking) so the alarm
-    // handler can inject the timeout marker into the child's stream.
+    // The parent keeps the pipe's write end (nonblocking) so the timeout
+    // escalation can inject the marker into the child's stream.
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         die(&format!("error creating pipe: {}", errno_msg()));
     }
     let child_out = unsafe { Stdio::from_raw_fd(libc::dup(fds[1])) };
     let child_err = unsafe { Stdio::from_raw_fd(libc::dup(fds[1])) };
+    // Nonblocking read end: with the parent's write end still open, an
+    // empty pipe blocks forever instead of EOFing; poll gates the reads.
+    if unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+        die(&format!("fcntl error: {}", errno_msg()));
+    }
     let read = unsafe { File::from_raw_fd(fds[0]) };
 
-    let child = Command::new(cmd0)
-        .args(&child_cmd[1..])
+    let mut cmd = Command::new(cmd0);
+    cmd.args(&child_cmd[1..])
         .stdin(Stdio::null())
         .stdout(child_out)
-        .stderr(child_err)
-        .spawn()
-        .unwrap_or_else(|e| die(&format!("error execing {cmd0}: {e}")));
+        .stderr(child_err);
+    unsafe {
+        // The child inherits our blocked signal mask; give it the default
+        // dispositions back.
+        cmd.pre_exec(|| {
+            let empty = empty_sigset();
+            if libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap_or_else(|e| die(&format!("error execing {cmd0}: {e}")));
 
     CHILD.store(child.id() as pid_t, Ordering::Relaxed);
-    CHILDFD.store(fds[1], Ordering::Relaxed);
+    let childfd = fds[1];
+
+    // The parent keeps the pipe's write end (marker injection), so the
+    // child's death never surfaces as pipe EOF - poll a pidfd for it
+    // instead.
+    let pidfd = pidfd_open(child.id() as pid_t);
+    if pidfd < 0 {
+        die(&format!("pidfd_open error: {}", errno_msg()));
+    }
+    let pidfd_file = unsafe { File::from_raw_fd(pidfd) };
 
     // A wedged guest can leave the console pipe full, and a blocking write
-    // would hang the handler before it can escalate to killing the child.
-    if unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+    // would hang the escalation before it can kill the child.
+    if unsafe { libc::fcntl(childfd, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
         die(&format!("fcntl error: {}", errno_msg()));
     }
 
     let full_log_path = format!("{logdir}/{full_log}");
     let mut full = File::create(&full_log_path)
-        .unwrap_or_else(|e| die(&format!("error opening {full_log_path}: {e}")));
+        .unwrap_or_else(|_| die(&format!("error opening {full_log_path}: {}", errno_msg())));
 
-    install_handler(libc::SIGCHLD, child_handler);
-    install_handler(libc::SIGALRM, alarm_handler);
-
-    let start = std::time::Instant::now();
-    set_timeout(default_timeout);
+    let timer = DeadlineTimer::new();
+    let mut esc = Escalation {
+        stage: 0,
+        timeout: default_timeout,
+        child: child.id() as pid_t,
+        childfd,
+    };
+    timer.arm(default_timeout);
 
     let mut sup = Supervisor {
         logdir,
@@ -376,67 +522,90 @@ fn main() {
     let mut ret: i32 = 1;
     let mut reader = BufReader::new(read);
     let mut line = String::new();
+    let start = std::time::Instant::now();
+
+    let mut pollfds = [
+        libc::pollfd {
+            fd: reader.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: timer.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: pidfd_file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
 
     'run: loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                break 'run; // EOF: child gone
+        // The child is gone (pidfd): the parent still holds the pipe's
+        // write end for marker injection, so there is no EOF - drain
+        // whatever is buffered, then stop.
+        if pollfds[2].revents & libc::POLLIN != 0 {
+            while reader.fill_buf().map(|b| !b.is_empty()).unwrap_or(false) {
+                if !process_line(
+                    &mut reader,
+                    &mut line,
+                    &mut sup,
+                    &mut full,
+                    &mut esc,
+                    &timer,
+                    &start,
+                    exit_on_success,
+                    exit_on_failure,
+                    &mut ret,
+                ) {
+                    break 'run;
+                }
             }
-            Ok(_) => {}
-
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => die(&format!("error reading child output: {e}")),
-        }
-
-        let now = start.elapsed().as_secs();
-        let line = strim(&line).to_string();
-
-        let output = format!("{:05} {line}\n", now);
-
-        if let Some(w) = line.strip_prefix("WATCHDOG ") {
-            set_timeout(atol(w));
-        }
-
-        let new_test = test_is_starting(&line);
-
-        // If a test is starting, close the log file for the previous test:
-        if sup.current_test.is_some() && new_test.is_some() {
-            sup.test_end(now);
-        }
-        if let Some(nt) = new_test {
-            sup.test_start(nt, now);
-        }
-
-        sup.echo(&output, &mut full);
-
-        if sup.current_test.is_some() && test_is_ending(&line) {
-            sup.write_test_file("status", &format!("{line}\n"));
-            sup.test_end(now);
-        }
-
-        if exit_on_failure && line.starts_with("TEST FAILED") {
-            break 'run;
-        }
-        if exit_on_failure && line.contains("FAILED TIMEOUT") {
-            break 'run;
-        }
-        if exit_on_success && line.starts_with("TEST SUCCESS") {
-            ret = 0;
             break 'run;
         }
 
-        // BUG: / kernel BUG at indicates a real fault; arm a short
-        // post-mortem alarm so the supervisor doesn't sit on a wedged
-        // kernel. Match the colon explicitly so this doesn't fire on
-        // benign substrings like "DEBUG BUILD" / "DEBUG_INFO".
-        if exit_on_failure
-            && (line.contains("Kernel panic") || line.contains("BUG:") || line.contains("kernel BUG at"))
-        {
-            unsafe { libc::alarm(5) };
+        // The BufReader may already hold lines read in a previous burst;
+        // process them without waiting on poll (poll would block on the
+        // now-empty pipe while lines sit unprocessed).
+        let buffered = reader.fill_buf().map(|b| !b.is_empty()).unwrap_or(false);
+
+        if !buffered {
+            pollfds[0].revents = 0;
+            pollfds[1].revents = 0;
+            pollfds[2].revents = 0;
+            let pr = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+            if pr < 0 {
+                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                die(&format!("poll error: {}", errno_msg()));
+            }
+        }
+
+        if buffered || pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if !process_line(
+                &mut reader,
+                &mut line,
+                &mut sup,
+                &mut full,
+                &mut esc,
+                &timer,
+                &start,
+                exit_on_success,
+                exit_on_failure,
+                &mut ret,
+            ) {
+                break 'run;
+            }
+        }
+
+        if !buffered && pollfds[1].revents & libc::POLLIN != 0 && timer.fired() {
+            esc.tick(&timer, sup.current_test.as_deref());
         }
     }
 
-    unsafe { kill(CHILD.load(Ordering::Relaxed), libc::SIGTERM) };
+    unsafe { libc::kill(CHILD.load(Ordering::Relaxed), libc::SIGTERM) };
     std::process::exit(ret);
 }

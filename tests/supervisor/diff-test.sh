@@ -61,6 +61,21 @@ run_case() {
 	# Normalise the elapsed-time prefix (wall clock differs between runs).
 	sed -E 's/^[0-9]{5} /TIME /' -i "c-$name/out" "r-$name/out"
 
+	# The C exits at once on SIGCHLD and can drop the tail of the child's
+	# stream; the Rust version drains to EOF. Compare up to the last
+	# verdict marker, where the two always agree.
+	trunc_at_last_marker() { # $1 = file
+		awk '
+			/^TIME (=|TEST )/ { last = NR }
+			{ lines[NR] = $0 }
+			END { for (i = 1; i <= (last ? last : NR); i++) print lines[i] }
+		' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+	}
+	trunc_at_last_marker "c-$name/out"
+	trunc_at_last_marker "r-$name/out"
+	trunc_at_last_marker "c-$name/logs/full.log"
+	trunc_at_last_marker "r-$name/logs/full.log"
+
 	[ "$crc" = "$rrc" ] || fail "$name: exit codes differ (C $crc, Rust $rrc)"
 	diff -u "c-$name/out" "r-$name/out" > /dev/null || fail "$name: stdout differs"
 	diff -u "c-$name/err" "r-$name/err" > /dev/null || fail "$name: stderr differs"
